@@ -33,3 +33,4 @@ class GRPOConfig:
 
     # Evaluation
     eval_samples: int = 200
+    val_size: int = 500          # Validation set carved from train

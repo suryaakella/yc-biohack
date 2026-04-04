@@ -11,10 +11,11 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from config import GRPOConfig
-from data import load_gsm8k, collate_prompts
+from data import load_gsm8k_with_val, collate_prompts
 from model import load_model_and_tokenizer, create_reference_model, generate_completions
 from reward import compute_reward
 from grpo import compute_group_advantages, compute_log_probs, grpo_loss
+from evaluate import evaluate
 
 
 def train():
@@ -33,10 +34,20 @@ def train():
     ref_model = create_reference_model(policy_model)
     print(f"Model loaded on {policy_model.device}")
 
-    # 2. Load dataset
-    print("Loading GSM8K...")
-    train_data = load_gsm8k("train")
+    # 2. Load dataset with validation split
+    print("Loading GSM8K (with validation split)...")
+    train_data, val_data = load_gsm8k_with_val(val_size=500)
     print(f"Training examples: {len(train_data)}")
+    print(f"Validation examples: {len(val_data)}")
+
+    # Baseline validation accuracy before any training
+    print("\n--- Baseline validation accuracy ---")
+    val_acc, val_correct, val_total, _ = evaluate(
+        policy_model, tokenizer, val_data[:100], config.max_new_tokens, desc="Baseline val"
+    )
+    print(f"Baseline val accuracy: {val_correct}/{val_total} ({val_acc:.1%})")
+    best_val_acc = val_acc
+    print()
 
     # 3. Setup optimizer
     optimizer = AdamW(policy_model.parameters(), lr=config.learning_rate)
@@ -142,11 +153,42 @@ def train():
                 tokenizer.save_pretrained(ckpt_path)
                 print(f"  Saved checkpoint to {ckpt_path}")
 
+                # --- Periodic validation eval (every save_every steps) ---
+                print(f"  Running validation eval...")
+                val_acc, val_correct, val_total, _ = evaluate(
+                    policy_model, tokenizer, val_data[:100],
+                    config.max_new_tokens, desc=f"Val (step {global_step})"
+                )
+                print(f"  Val accuracy: {val_correct}/{val_total} ({val_acc:.1%})")
+
+                if val_acc > best_val_acc:
+                    best_val_acc = val_acc
+                    best_path = os.path.join(config.output_dir, "best")
+                    policy_model.save_pretrained(best_path)
+                    tokenizer.save_pretrained(best_path)
+                    print(f"  New best! Saved to {best_path}")
+                elif val_acc < best_val_acc - 0.05:
+                    print(f"  WARNING: Val accuracy dropped by >5% from best ({best_val_acc:.1%})")
+                    print(f"  This may indicate overfitting. Consider stopping training.")
+
+                # Check KL health
+                if running_kl > 10.0:
+                    print(f"  WARNING: KL divergence is high ({running_kl:.2f})")
+                    print(f"  Model is drifting far from reference. Risk of reward hacking.")
+
+                policy_model.train()  # Back to training mode
+
     # Save final model
     final_path = os.path.join(config.output_dir, "final")
     policy_model.save_pretrained(final_path)
     tokenizer.save_pretrained(final_path)
-    print(f"\nTraining complete! Final model saved to {final_path}")
+    print(f"\nTraining complete!")
+    print(f"  Final model:  {final_path}")
+    print(f"  Best model:   {os.path.join(config.output_dir, 'best')}")
+    print(f"  Best val acc: {best_val_acc:.1%}")
+    print(f"\nNext steps:")
+    print(f"  python evaluate.py --checkpoint {os.path.join(config.output_dir, 'best')}")
+    print(f"  python evaluate.py --checkpoint {os.path.join(config.output_dir, 'best')} --full")
 
 
 if __name__ == "__main__":
